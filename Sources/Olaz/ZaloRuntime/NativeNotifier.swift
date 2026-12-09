@@ -69,9 +69,20 @@ enum NotificationPolicy {
     /// is fed from the native window (`NativeNotifier.startFocusBridge`); this is the native backstop for
     /// the one case that must never notify: the user is looking at the very conversation the message is in.
     static func shouldSuppress(appIsActive: Bool, mainWindowVisible: Bool, openConversation: String?,
-                               tag: String, userIdleSeconds: TimeInterval, idleThreshold: TimeInterval = 180) -> Bool {
-        guard appIsActive, mainWindowVisible, !tag.isEmpty, openConversation == tag else { return false }
-        return userIdleSeconds < idleThreshold
+                               tag: String, userIdleSeconds: TimeInterval, idleThreshold: TimeInterval = 180,
+                               panelConversation: String? = nil) -> Bool {
+        guard !tag.isEmpty, userIdleSeconds < idleThreshold else { return false }
+        // The menu-bar panel is on screen showing this very chat (it never activates the app).
+        if panelConversation == tag { return true }
+        guard appIsActive, mainWindowVisible, openConversation == tag else { return false }
+        return true
+    }
+
+    /// What the official FocusDetector is told ("focus" / "blur"): the user is in the chat window itself — the app is
+    /// frontmost and the main window is on screen and key. A menu-bar panel, the media viewer or a closed / minimized
+    /// window is not "using the app": the official client would then skip every banner and mark the open chat seen.
+    static func isUsingMainWindow(appIsActive: Bool, mainWindowVisible: Bool, mainWindowIsKey: Bool) -> Bool {
+        appIsActive && mainWindowVisible && mainWindowIsKey
     }
 
     /// The banner's inline "Trả lời" must not send into a hidden chat that is locked, nor while the hidden state is still unknown.
@@ -134,6 +145,11 @@ final class NativeNotifier: NSObject, UNUserNotificationCenterDelegate {
     private var attached = false
     private var orphanDrafts = FailedDraftStore()
     private var knownHidden: Set<String> = []
+    /// Last state sent on `visibility-change` (nil: none yet).
+    private var sentFocus: Bool?
+    private var diagnosticsTimer: Timer?
+    /// The conversation the menu-bar panel shows while it is on screen (set by `MenuBarModel`).
+    var panelConversationId: String?
 
     /// `UNUserNotificationCenter.current()` traps outside an app bundle (tests, `swift run`, probe).
     var isAvailable: Bool { Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil }
@@ -220,7 +236,8 @@ final class NativeNotifier: NSObject, UNUserNotificationCenterDelegate {
         }
         if NotificationPolicy.shouldSuppress(
             appIsActive: NSApp.isActive, mainWindowVisible: mainWindow()?.isVisible == true && mainWindow()?.isMiniaturized == false,
-            openConversation: engine?.openConversationId, tag: request.tag, userIdleSeconds: Self.userIdleSeconds()) {
+            openConversation: engine?.openConversationId, tag: request.tag, userIdleSeconds: Self.userIdleSeconds(),
+            panelConversation: panelConversationId) {
             notifierLog.info("notification suppressed: conversation is open and the app is in use")
             live[id] = nil
             return
@@ -384,23 +401,69 @@ final class NativeNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// Re-sends the current focus state (the page-load handler in `ZaloMainProcess` announces "focus" unconditionally).
-    func syncFocusState() { sendFocus(NSApp.isActive) }
+    func syncFocusState() { updateFocus(force: true) }
+
+    /// Whether the user is in the chat window right now (see `NotificationPolicy.isUsingMainWindow`).
+    private var isUsingMainWindow: Bool {
+        let window = mainWindow()
+        return NotificationPolicy.isUsingMainWindow(appIsActive: NSApp.isActive,
+                                                    mainWindowVisible: window?.isVisible == true && window?.isMiniaturized == false,
+                                                    mainWindowIsKey: window?.isKeyWindow == true)
+    }
+
+    private func updateFocus(force: Bool = false) {
+        let using = isUsingMainWindow
+        guard force || sentFocus != using else { return }
+        sentFocus = using
+        sendFocus(using)
+        // Let the official FocusDetector apply it, then log the notification gates (diagnostics, no content).
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            self?.engine?.callChat("diagnose", using ? "focus" : "blur", object: "__zaloNotification")
+        }
+    }
+
+    /// Logs the gates every minute too, so a missed banner can be matched with the state at that time.
+    private func startDiagnostics() {
+        diagnosticsTimer?.invalidate()
+        diagnosticsTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                // Permission turned on in System Settings is picked up without having to come back to the Olaz window.
+                Task { @MainActor in
+                    await self?.engine?.refreshNotificationAuthorization()
+                    self?.engine?.callChat("diagnose", "tick", object: "__zaloNotification")
+                }
+            }
+        }
+    }
 
     // MARK: Focus bridge — the official FocusDetector decides "app is in use" from these events
 
     private func startFocusBridge() {
-        let names: [(Notification.Name, Bool)] = [(NSApplication.didBecomeActiveNotification, true),
-                                                  (NSApplication.didResignActiveNotification, false)]
-        focusObservers = names.map { name, active in
+        // App activation and every key / visibility change of any window (main window, menu-bar panel, media viewer…):
+        // the state is recomputed and sent only when it changes.
+        let names: [Notification.Name] = [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification,
+                                          NSApplication.didHideNotification, NSApplication.didUnhideNotification,
+                                          NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+                                          NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
+                                          NSWindow.willCloseNotification, NSWindow.didChangeOcclusionStateNotification]
+        focusObservers = names.map { name in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.sendFocus(active) }
+                // Key-window changes settle after the notification (a closing window is still key while it closes).
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.updateFocus() } }
             }
         }
         activityMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]) { [weak self] event in
-            MainActor.assumeIsolated { self?.noteUserActivity() }
+            MainActor.assumeIsolated {
+                // Only input in the chat window counts as "using the app": typing in the menu-bar panel (which never
+                // activates Olaz) must not wake the official idle detector, or it stops every banner.
+                guard let self, let window = event.window, window === self.mainWindow(), self.isUsingMainWindow else { return }
+                self.noteUserActivity()
+            }
             return event
         }
-        sendFocus(NSApp.isActive)
+        updateFocus(force: true)
+        startDiagnostics()
     }
 
     /// `webContents.send('visibility-change', 'focus'|'blur', windowId)` as Electron's main does for the main window.

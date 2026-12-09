@@ -131,6 +131,26 @@ import Foundation
         #expect(!suppress(idle: 600))   // user stepped away: official idle rule still notifies
     }
 
+    @Test func menuBarPanelShowingTheChatSuppresses() {
+        func suppress(panel: String?, tag: String = "g1", idle: TimeInterval = 4) -> Bool {
+            NotificationPolicy.shouldSuppress(appIsActive: false, mainWindowVisible: false, openConversation: "g1", tag: tag,
+                                              userIdleSeconds: idle, panelConversation: panel)
+        }
+        #expect(suppress(panel: "g1"))
+        #expect(!suppress(panel: nil))
+        #expect(!suppress(panel: "g2"))
+        #expect(!suppress(panel: "g1", idle: 600))
+    }
+
+    /// The official client skips every banner (and marks the open chat seen) while it thinks the app is in use: only the
+    /// key, visible main window of the frontmost app counts — not the menu-bar panel, the viewer, or a closed window.
+    @Test func usingTheAppMeansTheMainWindow() {
+        #expect(NotificationPolicy.isUsingMainWindow(appIsActive: true, mainWindowVisible: true, mainWindowIsKey: true))
+        #expect(!NotificationPolicy.isUsingMainWindow(appIsActive: false, mainWindowVisible: true, mainWindowIsKey: true))
+        #expect(!NotificationPolicy.isUsingMainWindow(appIsActive: true, mainWindowVisible: false, mainWindowIsKey: false))
+        #expect(!NotificationPolicy.isUsingMainWindow(appIsActive: true, mainWindowVisible: true, mainWindowIsKey: false))
+    }
+
     @Test func attachmentTypeSniffing() {
         #expect(NotificationPolicy.attachmentType(for: Data([0x89, 0x50, 0x4E, 0x47, 0x0D]))?.ext == "png")
         #expect(NotificationPolicy.attachmentType(for: Data([0xFF, 0xD8, 0xFF, 0xE0]))?.ext == "jpg")

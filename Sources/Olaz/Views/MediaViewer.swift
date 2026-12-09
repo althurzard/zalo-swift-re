@@ -504,6 +504,9 @@ private struct MediaViewerContent: View {
     let item: MediaViewerItem
     @Environment(ZaloEngine.self) private var engine
 
+    private enum ViewerAction { case copy, save }
+    @State private var justDone: ViewerAction?
+
     /// The player's bars and the top bar fade together; photos keep the top bar.
     private var barsVisible: Bool { state.playback?.barsVisible ?? true }
 
@@ -592,6 +595,9 @@ private struct MediaViewerContent: View {
                 ocrControls
                 ZoomControls(zoom: state.zoom)
             }
+            if let message = viewerMessage, !message.menu.isProtected {
+                attachmentControls(message)
+            }
         }
         .padding(.leading, state.titlebar.leading)
         .padding(.trailing, 16)
@@ -599,6 +605,46 @@ private struct MediaViewerContent: View {
         .opacity(barsVisible ? 1 : 0)
         .allowsHitTesting(barsVisible)
         .animation(.easeOut(duration: 0.2), value: barsVisible)
+    }
+
+    /// The chat message behind the viewer (album rows are "<id>#<n>").
+    private var viewerMessage: ChatMessage? {
+        engine.messages[item.conversationId]?.first { $0.id == item.messageId }
+    }
+
+    /// "Copy hình ảnh" (photos) and "Lưu về máy", with a short checkmark once done.
+    private func attachmentControls(_ message: ChatMessage) -> some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if item.isPhoto {
+                    Button {
+                        Task { if await engine.performCopyPhoto(message) { flash(.copy) } }
+                    } label: {
+                        Label(justDone == .copy ? "Đã chép" : "Copy ảnh", systemImage: justDone == .copy ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .buttonStyle(.glass)
+                    .help("Sao chép ảnh vào clipboard")
+                }
+                Button {
+                    Task { if await engine.performSaveAttachment(message) != nil { flash(.save) } }
+                } label: {
+                    Label(justDone == .save ? "Đã lưu" : "Lưu", systemImage: justDone == .save ? "checkmark" : "square.and.arrow.down")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.glass)
+                .help("Lưu về thư mục Tải về")
+            }
+        }
+        .fixedSize()
+    }
+
+    private func flash(_ action: ViewerAction) {
+        justDone = action
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.6))
+            if justDone == action { justDone = nil }
+        }
     }
 
     private var ocrControls: some View {

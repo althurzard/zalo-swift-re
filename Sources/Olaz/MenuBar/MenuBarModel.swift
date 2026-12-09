@@ -13,10 +13,16 @@ final class MenuBarModel {
     let shell: ShellModel
 
     /// The conversation the panel shows; nil until the panel first opens.
-    private(set) var activeId: String?
+    private(set) var activeId: String? { didSet { syncNotifier() } }
     /// Bumped every time the panel opens: the view scrolls to the newest message and focuses the composer.
     private(set) var showTick = 0
-    private(set) var isShown = false
+    private(set) var isShown = false { didSet { syncNotifier() } }
+
+    /// While the panel is on screen, banners for the chat it shows are redundant (the panel never activates Olaz, so the
+    /// official client does not know the user is reading it).
+    private func syncNotifier() {
+        NativeNotifier.shared.panelConversationId = isShown ? activeId : nil
+    }
     /// How many of the newest messages are on screen; grows with "Xem tin cũ hơn" and quote jumps.
     private(set) var visibleCount = MenuBarModel.pageSize
 

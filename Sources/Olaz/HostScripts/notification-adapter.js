@@ -246,7 +246,52 @@
     // Native user input in the SwiftUI window, forwarded as the DOM event the official activity
     // tracker (ifvisible) listens for, so "user is active in the app" matches the official client.
     activity() { try { document.dispatchEvent(new Event('touchstart')); } catch {} },
+    // Diagnostics (no message content, no ids): the gates the official `_notifyNewMessage` checks before it builds a banner.
+    diagnose(reason) {
+      resolve();
+      const uid = userId();
+      const focus = findFocus();
+      const iv = safe(() => focus && focus.focusDetector && focus.focusDetector.ifvisible, null);
+      diag('gates(' + reason + ') permission=' + permission
+        + ' enabled=' + safe(() => !!S.notifier.isEnabled(uid), 'n/a')
+        + ' appActive=' + safe(() => !!focus.isActive(), 'n/a')
+        + ' ifvisible=' + safe(() => iv.now() ? 'active' : (iv.getIdleInfo ? JSON.stringify(iv.getIdleInfo()) : 'not-active'), 'n/a')
+        + ' visibility=' + safe(() => document.visibilityState, '?') + ' hasFocus=' + safe(() => document.hasFocus(), '?')
+        + ' notifierHooked=' + notifierHooked);
+    },
   };
+
+  // The official focus wrapper (`isActive()` over `this.focusDetector`), as `_isActive` / `_isSeenFunc` consult it.
+  let focusCache = null;
+  const findFocus = () => {
+    if (focusCache) return focusCache;
+    const req = window.__zaloRequire;
+    if (!req || typeof window.__zaloEachExport !== 'function') return null;
+    window.__zaloEachExport(req, (ex) => {
+      if (focusCache) return;
+      for (const o of [ex, ex && ex.default, ex && ex.b]) {
+        try { if (o && real(o) && typeof o.isActive === 'function' && 'focusDetector' in o && o.focusDetector) { focusCache = o; return; } } catch {}
+      }
+    });
+    return focusCache;
+  };
+
+  // Logs that the official notifier was asked to build a banner (it then calls `new Notification`, i.e. `_noti_create`).
+  let notifierHooked = false;
+  const hookNotifier = () => {
+    if (notifierHooked || !resolve() || !S.notifier) return;
+    const original = S.notifier.createNotifyForMessages;
+    if (typeof original !== 'function') return;
+    S.notifier.createNotifyForMessages = function (...args) {
+      safe(() => {
+        const last = args[0] && args[0][args[0].length - 1];
+        diag('createNotifyForMessages group=' + !!(last && String(last.toUid || '').startsWith('g')));
+      }, null);
+      return original.apply(this, args);
+    };
+    notifierHooked = true;
+  };
+  const hookTimer = setInterval(() => { hookNotifier(); if (notifierHooked) clearInterval(hookTimer); }, 2000);
 
   const t = setInterval(() => { try { publish(false); } catch (e) { diag('publish failed: ' + e); } }, 1500);
   window.addEventListener('beforeunload', () => clearInterval(t));

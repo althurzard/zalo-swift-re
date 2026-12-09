@@ -345,6 +345,14 @@ struct MessageRow: View {
                         toggleTranslation()
                     }
                 }
+                if !message.menu.isProtected {
+                    if case .photo = message.kind {
+                        barButton("Copy hình ảnh", symbol: "doc.on.doc") { engine.copyPhoto(message) }
+                    }
+                    if message.canSaveAttachment {
+                        barButton("Lưu về máy", symbol: "square.and.arrow.down") { engine.saveAttachment(message) }
+                    }
+                }
                 if message.menu.forward == .available {
                     barButton("Chia sẻ", symbol: "arrowshape.turn.up.right") { engine.requestForward(message) }
                 }
@@ -437,6 +445,9 @@ struct MessageRow: View {
                 }
                 if let caption = message.caption {
                     Button("Copy chú thích", systemImage: "text.quote") { engine.copyText(caption, in: message.conversationId) }
+                }
+                if message.canSaveAttachment {
+                    Button("Lưu về máy", systemImage: "square.and.arrow.down") { engine.saveAttachment(message) }
                 }
             }
             if message.translatableText != nil {
@@ -552,7 +563,8 @@ struct MessageRow: View {
             // Files are cards, not bubbles: neutral for both sides, no tail.
             VStack(alignment: .leading, spacing: 6) {
                 if let quote = message.quote { QuoteBlock(quote: quote, mine: false) }
-                FileCard(name: name, size: size, url: url, mine: false)
+                FileCard(name: name, size: size, url: url, mine: false,
+                         onSave: message.menu.isProtected ? nil : { engine.saveAttachment(message) })
             }
             .padding(10)
             .cardChrome(radius: 16)
@@ -1146,6 +1158,8 @@ struct FileCard: View {
     let size: Int64
     let url: URL?
     let mine: Bool
+    /// "Lưu về máy" (copy into ~/Downloads); nil hides the button (e.g. "Chặn chia sẻ").
+    var onSave: (() -> Void)? = nil
     @State private var downloading = false
     @State private var note: String?
 
@@ -1184,6 +1198,24 @@ struct FileCard: View {
     }
 
     var body: some View {
+        HStack(spacing: 6) {
+            openButton
+            if let onSave, url != nil {
+                Button(action: onSave) {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.system(size: 14, weight: .medium))
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.primary.opacity(0.08)))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Lưu về máy (Tải về)")
+                .accessibilityLabel("Lưu về máy")
+            }
+        }
+    }
+
+    private var openButton: some View {
         Button(action: open) {
             HStack(spacing: 10) {
                 Image(systemName: symbol)
@@ -1201,11 +1233,12 @@ struct FileCard: View {
                 if downloading {
                     ProgressView().controlSize(.small)
                 } else if url != nil {
-                    Image(systemName: "arrow.down.circle").font(.system(size: 16)).opacity(0.8)
+                    Image(systemName: "arrow.up.forward.square").font(.system(size: 15)).opacity(0.8)
                 }
             }
         }
         .buttonStyle(.plain)
+        .help("Mở tệp")
         .disabled(url == nil)
     }
 

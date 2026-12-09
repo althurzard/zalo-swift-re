@@ -424,3 +424,36 @@ import Foundation
         #expect(try FileSystemBridge.hardlinks(of: original.path, under: root.appendingPathComponent("missing").path).isEmpty)
     }
 }
+
+@Suite struct AttachmentSaverTests {
+    @Test func sanitizesSenderNames() {
+        #expect(AttachmentSaver.sanitize("../../etc/passwd") == "-..-etc-passwd")
+        #expect(AttachmentSaver.sanitize("  .hidden.pdf ") == "hidden.pdf")
+        #expect(AttachmentSaver.sanitize("a:b\u{0007}.docx") == "a-b.docx")
+        #expect(AttachmentSaver.sanitize("   ") == "Zalo_file")
+        #expect(AttachmentSaver.sanitize(String(repeating: "x", count: 300) + ".pdf").hasSuffix(".pdf"))
+    }
+
+    @Test func neverOverwrites() {
+        let dir = URL(fileURLWithPath: "/tmp/d")
+        let taken: Set<String> = ["/tmp/d/a.pdf", "/tmp/d/a (1).pdf", "/tmp/d/b"]
+        #expect(AttachmentSaver.uniqueDestination(for: "a.pdf", in: dir) { taken.contains($0.path) }.lastPathComponent == "a (2).pdf")
+        #expect(AttachmentSaver.uniqueDestination(for: "b", in: dir) { taken.contains($0.path) }.lastPathComponent == "b (1)")
+        #expect(AttachmentSaver.uniqueDestination(for: "c.png", in: dir) { taken.contains($0.path) }.lastPathComponent == "c.png")
+    }
+
+    @Test func savesWithSniffedExtension() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("saver-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let source = root.appendingPathComponent("blob")
+        try Data([0xFF, 0xD8, 0xFF, 0xE0, 0, 0]).write(to: source)
+        let out = root.appendingPathComponent("out")
+        let first = try AttachmentSaver.save(source, suggestedName: "Zalo_20261209_101500", into: out)
+        let second = try AttachmentSaver.save(source, suggestedName: "Zalo_20261209_101500", into: out)
+        #expect(first.lastPathComponent == "Zalo_20261209_101500.jpg")
+        #expect(second.lastPathComponent == "Zalo_20261209_101500 (1).jpg")
+        #expect(fm.contentsEqual(atPath: first.path, andPath: source.path))
+    }
+}

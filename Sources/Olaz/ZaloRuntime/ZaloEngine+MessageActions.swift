@@ -146,6 +146,98 @@ extension ChatMessage {
     }
 }
 
+extension ChatMessage {
+    /// Photos, videos and files with something to download ("Lưu về máy").
+    var canSaveAttachment: Bool {
+        switch kind {
+        case .photo, .video: return true
+        case .file(_, _, let url): return url != nil
+        default: return false
+        }
+    }
+}
+
+/// Copies a downloaded attachment into a folder without overwriting (pure file logic, unit tested).
+enum AttachmentSaver {
+    nonisolated static func downloadsDirectory() -> URL {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+    }
+
+    nonisolated static func stamp(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd_HHmmss"
+        return formatter.string(from: date)
+    }
+
+    /// The sender's name made safe for one path component: no folders, no hidden file, never empty.
+    nonisolated static func sanitize(_ name: String) -> String {
+        var cleaned = name.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            .components(separatedBy: .controlCharacters).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while cleaned.hasPrefix(".") { cleaned.removeFirst() }
+        if cleaned.count > 200 {
+            let ext = (cleaned as NSString).pathExtension
+            let base = String((cleaned as NSString).deletingPathExtension.prefix(190))
+            cleaned = ext.isEmpty ? base : base + "." + ext
+        }
+        return cleaned.isEmpty ? "Zalo_file" : cleaned
+    }
+
+    /// Extension sniffed from the bytes for names that have none (CDN photo files carry no extension).
+    nonisolated static func sniffedExtension(of file: URL) -> String? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        let bytes = [UInt8]((try? handle.read(upToCount: 12)) ?? Data())
+        if bytes.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if bytes.starts(with: [0xFF, 0xD8, 0xFF]) { return "jpg" }
+        if bytes.starts(with: [0x47, 0x49, 0x46, 0x38]) { return "gif" }
+        if bytes.count >= 12, bytes[0...3] == [0x52, 0x49, 0x46, 0x46], bytes[8...11] == [0x57, 0x45, 0x42, 0x50] { return "webp" }
+        if bytes.count >= 12, bytes[4...7] == [0x66, 0x74, 0x79, 0x70] {
+            let brand = String(decoding: bytes[8...11], as: UTF8.self)
+            if ["heic", "heix", "mif1"].contains(brand) { return "heic" }
+            return "mp4"
+        }
+        if bytes.starts(with: [0x00, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C]) || bytes.starts(with: [0xFF, 0x0A]) { return "jxl" }
+        if bytes.starts(with: [0x25, 0x50, 0x44, 0x46]) { return "pdf" }
+        return nil
+    }
+
+    /// `name`, or `name (1)`, `name (2)`… — the first that does not exist in `directory`.
+    nonisolated static func uniqueDestination(for name: String, in directory: URL, exists: (URL) -> Bool) -> URL {
+        let base = (name as NSString).deletingPathExtension
+        let ext = (name as NSString).pathExtension
+        var candidate = directory.appendingPathComponent(name)
+        var n = 1
+        while exists(candidate), n < 10_000 {
+            candidate = directory.appendingPathComponent(ext.isEmpty ? "\(base) (\(n))" : "\(base) (\(n)).\(ext)")
+            n += 1
+        }
+        return candidate
+    }
+
+    /// Copies `source` into `directory` and marks it quarantined (it came from the network: Gatekeeper checks it on open).
+    nonisolated static func save(_ source: URL, suggestedName: String, into directory: URL) throws -> URL {
+        let fm = FileManager.default
+        var name = sanitize(suggestedName)
+        if (name as NSString).pathExtension.isEmpty {
+            if let ext = sniffedExtension(of: source) ?? (source.pathExtension.isEmpty ? nil : source.pathExtension) {
+                name += "." + ext
+            }
+        }
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        let destination = uniqueDestination(for: name, in: directory) { fm.fileExists(atPath: $0.path) }
+        try fm.copyItem(at: source, to: destination)
+        var values = URLResourceValues()
+        values.quarantineProperties = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload,
+                                       kLSQuarantineAgentNameKey as String: "Olaz"]
+        var marked = destination
+        try? marked.setResourceValues(values)
+        return destination
+    }
+}
+
 extension ZaloEngine {
     // MARK: Copy (native)
 
@@ -161,25 +253,93 @@ extension ZaloEngine {
 
     /// "Copy hình ảnh": the photo as the official loader has it (local copy first, then the CDN), on the pasteboard as an image.
     func copyPhoto(_ message: ChatMessage) {
-        guard case .photo(let url, _, _) = message.kind else { return }
+        Task { await performCopyPhoto(message) }
+    }
+
+    /// Returns whether the photo is now on the pasteboard.
+    @discardableResult
+    func performCopyPhoto(_ message: ChatMessage) async -> Bool {
+        guard case .photo(let url, _, _) = message.kind else { return false }
         let conversation = message.conversationId
-        Task {
-            guard await copyAllowed(in: conversation) else { return }
-            var data: Data?
+        guard await copyAllowed(in: conversation) else { return false }
+        var data: Data?
+        if case .file(let file) = await resolveMedia(conversationId: conversation, messageId: message.id, kind: .photo),
+           MediaLoader.isAllowedLocalFile(file) {
+            data = try? Data(contentsOf: file)
+        }
+        if data == nil, !message.isE2EE, let url, url.scheme == "https" {
+            data = try? await MediaLoader.shared.data(for: url)
+        }
+        guard let data, let image = NSImage(data: data) else {
+            CardActionCenter.shared.show("Không sao chép được hình ảnh. Hãy thử lại.", in: conversation)
+            return false
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([image])
+        CardActionCenter.shared.show("Đã sao chép", in: conversation)
+        return true
+    }
+
+    // MARK: Lưu về máy (native)
+
+    /// "Lưu về máy": the photo / video / file as the official loader has it, copied into ~/Downloads under a name that
+    /// does not overwrite anything there. Refused under "Chặn chia sẻ" like the copies.
+    func saveAttachment(_ message: ChatMessage) {
+        Task { await performSaveAttachment(message) }
+    }
+
+    /// Returns the saved file, nil when nothing was saved (already saving, refused, or failed — the toast says which).
+    @discardableResult
+    func performSaveAttachment(_ message: ChatMessage) async -> URL? {
+        guard message.canSaveAttachment else { return nil }
+        let conversation = message.conversationId
+        let key = "\(conversation)|\(message.id)|save"
+        guard messageActionsBusy.insert(key).inserted else { return nil }
+        defer { messageActionsBusy.remove(key) }
+        guard await copyAllowed(in: conversation) else { return nil }
+        CardActionCenter.shared.show("Đang tải về…", in: conversation)
+        guard let (source, name) = await attachmentFile(for: message) else {
+            CardActionCenter.shared.show("Không tải được tệp. Hãy thử lại.", in: conversation)
+            return nil
+        }
+        do {
+            let saved = try await Task.detached(priority: .userInitiated) {
+                try AttachmentSaver.save(source, suggestedName: name, into: AttachmentSaver.downloadsDirectory())
+            }.value
+            CardActionCenter.shared.show("Đã lưu \(saved.lastPathComponent) vào Tải về", in: conversation)
+            return saved
+        } catch {
+            EngineLog.shared.write("save attachment failed: \(error.localizedDescription)")
+            CardActionCenter.shared.show("Không lưu được tệp vào Tải về.", in: conversation)
+            return nil
+        }
+    }
+
+    /// The local file behind an attachment and the name it should be saved under.
+    private func attachmentFile(for message: ChatMessage) async -> (URL, String)? {
+        let conversation = message.conversationId
+        let stamp = AttachmentSaver.stamp(message.date)
+        switch message.kind {
+        case .photo(let url, _, _):
             if case .file(let file) = await resolveMedia(conversationId: conversation, messageId: message.id, kind: .photo),
                MediaLoader.isAllowedLocalFile(file) {
-                data = try? Data(contentsOf: file)
+                return (file, "Zalo_\(stamp)")
             }
-            if data == nil, !message.isE2EE, let url, url.scheme == "https" {
-                data = try? await MediaLoader.shared.data(for: url)
+            if !message.isE2EE, let url, url.scheme == "https", let file = try? await MediaLoader.shared.localFile(for: url) {
+                return (file, "Zalo_\(stamp)")
             }
-            guard let data, let image = NSImage(data: data) else {
-                CardActionCenter.shared.show("Không sao chép được hình ảnh. Hãy thử lại.", in: conversation)
-                return
+            return nil
+        case .video:
+            if case .file(let file) = await resolveMedia(conversationId: conversation, messageId: message.id, kind: .video),
+               MediaLoader.isAllowedLocalFile(file) {
+                return (file, "Zalo_\(stamp).mp4")
             }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.writeObjects([image])
-            CardActionCenter.shared.show("Đã sao chép", in: conversation)
+            return nil
+        case .file(let name, _, let url):
+            guard let url, let file = try? await MediaLoader.shared.localFile(for: url) else { return nil }
+            return (file, name)
+        default:
+            return nil
         }
     }
 
